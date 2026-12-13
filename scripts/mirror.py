@@ -34,6 +34,7 @@ class Platform:
     files_prefix: str
     source_name_template: str  # expected final file name on the source
     asset_template: str        # published asset name
+    backfill: tuple[str, ...] = ()  # older versions still hosted on the source
 
     @property
     def secrets(self) -> list[str]:
@@ -66,6 +67,7 @@ def load_config(source: dict) -> Config:
                 files_prefix=str(p["files_prefix"]),
                 source_name_template=str(p["source_name_template"]),
                 asset_template=str(p["asset_template"]),
+                backfill=tuple(str(v) for v in p.get("backfill", [])),
             )
             for p in source["platforms"]
         )
@@ -86,6 +88,8 @@ def load_config(source: dict) -> Config:
             raise ValueError("files_prefix must start and end with '/'")
         if "{version}" not in p.source_name_template or "{version}" not in p.asset_template:
             raise ValueError("name templates must contain '{version}'")
+        if not all(_VERSION_RE.fullmatch(v) for v in p.backfill):
+            raise ValueError("backfill entries must be versions")
     return config
 
 
@@ -176,6 +180,20 @@ def fetch_feed(config: Config, platform: Platform) -> Build:
         md5 = ""
     _check_https_host(url, config.files_host)
     return Build(platform=platform, version=version, url=url, md5=md5)
+
+
+def backfill_builds(config: Config, platform: Platform, skip: set[str]) -> list[Build]:
+    return [
+        Build(
+            platform=platform,
+            version=version,
+            url=f"https://{config.files_host}{platform.files_prefix}"
+                f"{platform.source_name_template.format(version=version)}",
+            md5="",
+        )
+        for version in platform.backfill
+        if version not in skip
+    ]
 
 
 def download(config: Config, build: Build, destination: Path) -> str:
@@ -301,11 +319,15 @@ def main() -> int:
     builds: list[Build] = []
     failures = 0
     for platform in config.platforms:
+        current: set[str] = set()
         try:
-            builds.append(fetch_feed(config, platform))
+            build = fetch_feed(config, platform)
+            builds.append(build)
+            current.add(build.version)
         except Exception as exc:  # noqa: BLE001
             failures += 1
             print(f"[{platform.key}] feed fetch failed: {type(exc).__name__}", file=sys.stderr)
+        builds += backfill_builds(config, platform, current)
 
     if not args.include_prereleases:
         builds = [b for b in builds if not b.prerelease]
