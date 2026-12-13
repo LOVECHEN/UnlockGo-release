@@ -1,0 +1,88 @@
+name: Mirror UnlockGo
+
+on:
+  schedule:
+    - cron: '37 */6 * * *'   # 每 6 小时检查官方更新源
+  workflow_dispatch:
+    inputs:
+      include_prereleases:
+        description: Also mirror -rc / -beta builds (as GitHub pre-releases)
+        type: boolean
+        default: true
+      max_per_run:
+        description: Maximum new releases to publish in this run (1-128)
+        type: number
+        default: 16
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unlockgo-release-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'LOVECHEN/UnlockGo-release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Random schedule offset
+        if: github.event_name == 'schedule'
+        run: sleep "$(shuf -i 0-1800 -n 1)"
+      - name: Mirror UnlockGo builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UNLOCKGO_MIRROR_CONFIG: ${{ secrets.UNLOCKGO_MIRROR_CONFIG }}
+          MAX_PER_RUN: ${{ inputs.max_per_run || 16 }}
+          INCLUDE_PRERELEASES: ${{ (github.event_name == 'schedule' || inputs.include_prereleases) && 'true' || 'false' }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          if [ "$INCLUDE_PRERELEASES" = "true" ]; then
+            python3 -I -B scripts/mirror.py --include-prereleases --max-per-run "$MAX_PER_RUN"
+          else
+            python3 -I -B scripts/mirror.py --max-per-run "$MAX_PER_RUN"
+          fi
+
+  keepalive:
+    if: github.repository == 'LOVECHEN/UnlockGo-release' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Keep scheduled workflow active
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%u)" != 7 ] || [ "$(date -u +%H)" != 00 ]; then exit 0; fi
+          date -u '+Last checked: %Y-%m-%d %H:%M UTC' > .keepalive
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .keepalive
+          git commit -m 'chore: keep scheduled mirror active'
+          git push
+
+  cleanup-runs:
+    if: always() && github.repository == 'LOVECHEN/UnlockGo-release'
+    needs: [mirror, keepalive]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Keep only the current workflow run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/mirror.yml/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status == "completed") | .id')
+          while IFS= read -r run_id; do
+            if [ -n "$run_id" ] && [ "$run_id" != "$GITHUB_RUN_ID" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" || true
+            fi
+          done <<< "$runs"
